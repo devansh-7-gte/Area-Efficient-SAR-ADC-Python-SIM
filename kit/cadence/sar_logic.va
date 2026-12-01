@@ -1,0 +1,118 @@
+// sar_logic.va - behavioural SAR controller + conversion logger for Spectre.
+//
+// Use this in Phase 2/3 so you can simulate the real comparator and real
+// capacitor DAC in plain Spectre (no AMS Designer needed). Replace it with the
+// transistor/standard-cell SAR logic later; the pin-out stays the same.
+//
+// Create it in Virtuoso: File > New > Cellview, type "VerilogA", paste this,
+// save, and let Virtuoso generate the symbol.
+//
+// Timing (one conversion = nsamp + 12 + nidle master-clock cycles):
+//   cycles 0 .. nsamp-1 : track (phi_s high). phi_s falls at the FALLING
+//                         edge of cycle nsamp-1 -> hold; vin is logged here.
+//   cycles nsamp .. nsamp+11 : one bit per cycle, MSB first.
+//        rising edge  : trial bit set to 1 (DAC settles for half a cycle)
+//        falling edge : comparator clock clkc goes high (comparator fires)
+//        next rising  : comparator read; bit kept (1) or cleared (0);
+//                       clkc returns low (comparator resets)
+//   cycle nsamp+12 : eoc high; the 12-bit raw code is written to the log.
+//
+// Default nsamp = 2, nidle = 1 -> 15 cycles per conversion:
+//   1 MS/s needs a 15 MHz master clock.
+//
+// Outputs b[0] .. b[11]: b[0] is the FIRST (MSB) decision. Each drives the
+// switch driver of its capacitor bank (Vref when 1, ground when 0 on the P
+// side; the opposite on the N side). During tracking all bits are 0 - your
+// switch drivers must connect the bottom plates to the input while phi_s is
+// high, and both top nodes (comparator node AND bridge/LSB node) to Vcm.
+//
+// polarity: set so that a DC input at +3/4 of full scale gives b[0] = 1.
+//   If your first test gives b[0] = 0 there, change polarity to -1.
+//
+// Log file: adc_codes.csv, columns vin,code (code = 12-bit raw word, MSB
+// first). It is written in Spectre's working directory - normally the
+// netlist directory of the simulation. If you cannot find it:
+//   find ~/simulation -name adc_codes.csv
+
+`include "constants.vams"
+`include "disciplines.vams"
+
+`define NB 12
+
+module sar_logic(clk, cmp, vinp, vinn, phi_s, clkc, eoc, b);
+    input  clk, cmp, vinp, vinn;
+    output phi_s, clkc, eoc;
+    output [`NB-1:0] b;
+    electrical clk, cmp, vinp, vinn, phi_s, clkc, eoc;
+    electrical [`NB-1:0] b;
+
+    parameter real    vdd      = 1.0;
+    parameter real    vth      = 0.5;
+    parameter real    tr       = 20p;
+    parameter integer nsamp    = 2 from [1:inf);   // track cycles
+    parameter integer nidle    = 1 from [1:inf);   // must be >= 1 (logging cycle)
+    parameter integer polarity = 1 from [-1:1] exclude 0;
+    parameter integer logging  = 1 from [0:1];
+
+    integer cnt, k, code, fh, dec, ntot;
+    integer bits[0:`NB-1];
+    real    vin_s, vphi, vclkc, veoc;
+    genvar  j;
+
+    analog begin
+        @(initial_step) begin
+            ntot  = nsamp + `NB + nidle;
+            cnt   = 0;
+            vphi  = vdd;  vclkc = 0;  veoc = 0;  vin_s = 0;
+            for (k = 0; k < `NB; k = k + 1) bits[k] = 0;
+            if (logging) begin
+                fh = $fopen("adc_codes.csv");
+                $fstrobe(fh, "vin,code");
+            end
+        end
+
+        // Rising edge: resolve the bit tested in the cycle that just ended,
+        // advance the counter, then set up the new cycle.
+        @(cross(V(clk) - vth, +1)) begin
+            if (cnt >= nsamp && cnt < nsamp + `NB) begin
+                dec = (V(cmp) > vth) ? 1 : 0;
+                if (polarity < 0) dec = 1 - dec;
+                bits[cnt - nsamp] = dec;
+            end
+            vclkc = 0;
+            cnt = cnt + 1;
+            if (cnt >= ntot) cnt = 0;
+
+            if (cnt == 0) begin                          // new sample: track
+                vphi = vdd;  veoc = 0;
+                for (k = 0; k < `NB; k = k + 1) bits[k] = 0;
+            end else if (cnt >= nsamp && cnt < nsamp + `NB) begin
+                bits[cnt - nsamp] = 1;                   // trial
+            end else if (cnt == nsamp + `NB) begin       // conversion done
+                code = 0;
+                for (k = 0; k < `NB; k = k + 1) code = 2 * code + bits[k];
+                veoc = vdd;
+                if (logging) $fstrobe(fh, "%.9e,%d", vin_s, code);
+            end
+        end
+
+        // Falling edge: end of tracking, and the comparator clock.
+        @(cross(V(clk) - vth, -1)) begin
+            if (cnt == nsamp - 1) begin
+                vphi  = 0;                               // hold
+                vin_s = V(vinp) - V(vinn);
+            end
+            if (cnt >= nsamp && cnt < nsamp + `NB) vclkc = vdd;
+        end
+
+        @(final_step) begin
+            if (logging) $fclose(fh);
+        end
+
+        V(phi_s) <+ transition(vphi,  0, tr, tr);
+        V(clkc)  <+ transition(vclkc, 0, tr, tr);
+        V(eoc)   <+ transition(veoc,  0, tr, tr);
+        for (j = 0; j < `NB; j = j + 1)
+            V(b[j]) <+ transition(bits[j] * vdd, 0, tr, tr);
+    end
+endmodule

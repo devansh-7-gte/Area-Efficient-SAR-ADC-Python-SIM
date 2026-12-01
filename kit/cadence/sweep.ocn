@@ -1,0 +1,67 @@
+; sweep.ocn - headless Spectre runs of the SAR ADC testbench, one run per
+; mismatch set, each run's adc_codes.csv copied to its own file.
+;
+; Run from a terminal (not the CIW):
+;     ocean -nograph -replay sweep.ocn
+;
+; Before the first run:
+;  1. In ADE, open your testbench (e.g. SAR_TB), add the design variables
+;     used in the schematic (cu, vdd, vref, vcm, fin, fclk and the mismatch
+;     variables dp_m32 ... dn_l1 - see make_mismatch_sets.py), and netlist
+;     once (Simulation > Netlist > Create). That writes the netlist this
+;     script points at.
+;  2. Edit every path marked EDIT below. Model-file section names differ
+;     between gpdk045 releases: copy the exact path and section from
+;     ADE > Setup > Model Libraries.
+;
+; 15 MHz clock = 2 track + 12 bit + 1 idle cycles per 1 us conversion.
+; One sine run (coherent): N = 1024 conversions, M = 31 cycles ->
+;   fin = 31/1024 * 1 MHz = 30.2734 kHz, stop = (N + 4) us.
+; One ramp run (for calibration): a slow ramp from -1 % to +101 % of full
+;   scale over the same time; set the source with the 'mode' variable or use
+;   a second testbench.
+
+simulator( 'spectre )
+design(     "/home/EDIT/simulation/SAR_TB/spectre/schematic/netlist/netlist" )
+resultsDir( "/home/EDIT/simulation/SAR_TB/spectre/schematic" )
+modelFile( '("/EDIT/gpdk045/models/spectre/gpdk045.scs" "tt") )
+
+analysis( 'tran ?stop "1028u" ?errpreset "moderate" )
+temp( 27 )
+
+desVar( "vdd"  1.0 )
+desVar( "vref" 1.0 )
+desVar( "vcm"  0.5 )
+desVar( "fclk" 15e6 )
+desVar( "fin"  30.2734375e3 )
+desVar( "cu"   5f )
+
+runDir  = "/home/EDIT/simulation/SAR_TB/spectre/schematic/netlist"
+dataDir = "/home/EDIT/sar/data"
+sh( sprintf( nil "mkdir -p %s" dataDir ) )
+
+; ---------- loop over mismatch sets (first column = chip id) ----------
+fin = infile( "/home/EDIT/sar/mismatch_sets.csv" )
+gets( header fin )
+names = parseString( header ",\n" )
+chip  = 0
+while( gets( line fin )
+    vals = parseString( line ",\n" )
+    chip = chip + 1
+    for( i 1 length(names) - 1
+        desVar( nth(i names) evalstring( nth(i vals) ) )
+    )
+    printf( "running chip %d\n" chip )
+    run()
+    sh( sprintf( nil "cp %s/adc_codes.csv %s/sine_chip%d.csv" runDir dataDir chip ) )
+)
+close( fin )
+
+; ---------- corners (example): repeat the nominal chip at each corner ------
+; foreach( c '("ff" "ss" "fs" "sf")
+;     modelFile( list( list( "/EDIT/gpdk045/models/spectre/gpdk045.scs" c ) ) )
+;     run()
+;     sh( sprintf( nil "cp %s/adc_codes.csv %s/sine_%s.csv" runDir dataDir c ) )
+; )
+
+exit()
